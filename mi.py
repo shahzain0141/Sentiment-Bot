@@ -1,0 +1,265 @@
+# app.py
+import os
+import streamlit as st
+import speech_recognition as sr
+import sounddevice as sd
+import requests
+import sqlite3
+import base64
+import time
+from cryptography.fernet import Fernet
+from openai import OpenAI
+
+# ----------------------------
+# Environment Setup
+# ----------------------------
+from dotenv import load_dotenv
+load_dotenv()
+
+OPENAI_API_KEY = os.getenv("OPENAI_API_KEY")
+if not OPENAI_API_KEY:
+    st.error("⚠️ OPENAI_API_KEY not found in .env file")
+client = OpenAI(api_key=OPENAI_API_KEY)
+
+# ----------------------------
+# Encryption Setup
+# ----------------------------
+KEY_FILE = "secret.key"
+
+if not os.path.exists(KEY_FILE):
+    key = Fernet.generate_key()
+    with open(KEY_FILE, "wb") as key_file:
+        key_file.write(key)
+else:
+    with open(KEY_FILE, "rb") as key_file:
+        key = key_file.read()
+
+cipher = Fernet(key)
+
+def encrypt_text(text):
+    return cipher.encrypt(text.encode())
+
+def decrypt_text(token):
+    return cipher.decrypt(token).decode()
+
+# ----------------------------
+# Database Setup (local encrypted history)
+# ----------------------------
+conn = sqlite3.connect("chat_history.db")
+c = conn.cursor()
+c.execute("""CREATE TABLE IF NOT EXISTS history (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                emotion TEXT,
+                text BLOB,
+                timestamp DATETIME DEFAULT CURRENT_TIMESTAMP
+            )""")
+conn.commit()
+
+def save_history(emotion, text):
+    enc_text = encrypt_text(text)
+    c.execute("INSERT INTO history (emotion, text) VALUES (?, ?)", (emotion, enc_text))
+    conn.commit()
+
+def get_history():
+    c.execute("SELECT emotion, text, timestamp FROM history ORDER BY timestamp DESC LIMIT 10")
+    rows = c.fetchall()
+    return [(e, decrypt_text(t), ts) for e, t, ts in rows]
+
+# ----------------------------
+# Emotion Detection with OpenAI
+# ----------------------------
+def detect_emotion(user_input):
+    prompt = f"Detect the emotion of this text: '{user_input}'. Respond with only one word: Positive, Negative, or Neutral."
+    response = client.chat.completions.create(
+        model="gpt-4o-mini",
+        messages=[{"role": "system", "content": "You are an emotion detection assistant."},
+                  {"role": "user", "content": prompt}]
+    )
+    emotion = response.choices[0].message.content.strip()
+    save_history(emotion, user_input)
+    return emotion
+
+# ----------------------------
+# Motivational Response Generator
+# ----------------------------
+def generate_motivational_reply(emotion):
+    prompt = f"The user feels {emotion}. Provide a short motivational and empathetic response."
+    response = client.chat.completions.create(
+        model="gpt-4o-mini",
+        messages=[{"role": "system", "content": "You are a kind and empathetic assistant."},
+                  {"role": "user", "content": prompt}]
+    )
+    return response.choices[0].message.content.strip()
+
+# ----------------------------
+# Speech-to-Text (Realtime)
+# ----------------------------
+import sounddevice as sd
+import soundfile as sf
+import numpy as np
+
+def speech_to_text():
+    st.info("🎤 Speak now... (recording for 5 seconds)")
+    duration = 5  # seconds
+    samplerate = 16000  # Whisper prefers 16kHz
+
+    try:
+        # Record from mic
+        recording = sd.rec(int(duration * samplerate), samplerate=samplerate, channels=1, dtype='int16')
+        sd.wait()  # Wait until recording is finished
+
+        # Save to WAV
+        sf.write("temp.wav", recording, samplerate)
+
+        # Send to OpenAI Whisper
+        with open("temp.wav", "rb") as f:
+            transcript = client.audio.transcriptions.create(
+                model="whisper-1",
+                file=f,
+                language="en"  # 👈 Force English output
+            )
+
+        return transcript.text
+
+    except Exception as e:
+        st.error(f"Sounddevice error: {e}")
+        return ""
+
+
+# ----------------------------
+# Nearby Psychiatrists via OpenStreetMap
+# ----------------------------
+# ----------------------------
+# Nearby Psychiatrists via Geoapify
+# ----------------------------
+
+def find_nearby_psychiatrists(location="Rawalpindi"):
+    """
+    Uses Geoapify Places API to find nearby hospitals, clinics, doctors, or psychiatrists.
+    """
+    api_key = os.getenv("GEOAPIFY_API_KEY")
+    if not api_key:
+        return [{"error": "Geoapify API key missing. Add GEOAPIFY_API_KEY to your .env"}]
+
+    try:
+        # Step 1: Geocode city name to lat/lon
+        geocode_url = f"https://api.geoapify.com/v1/geocode/search?text={location}&apiKey={api_key}"
+        geo_resp = requests.get(geocode_url, timeout=15).json()
+        if not geo_resp.get("features"):
+            return [{"error": "Location not found"}]
+
+        lat = geo_resp["features"][0]["properties"]["lat"]
+        lon = geo_resp["features"][0]["properties"]["lon"]
+        
+        # Override with Rawalpindi coordinates if needed
+        if location.lower() == "rawalpindi":
+            lat, lon = 33.6844, 73.0479
+
+        # Step 2: Search for healthcare places nearby
+        categories = [
+            "healthcare.hospital",
+            "healthcare.clinic", 
+            "healthcare.doctor",
+            "healthcare.psychiatrist"
+        ]
+        
+        all_results = []
+        
+        for cat in categories:
+            places_url = (
+                f"https://api.geoapify.com/v2/places?"
+                f"categories={cat}&filter=circle:{lon},{lat},10000&limit=10&apiKey={api_key}"
+            )
+            
+            places_resp = requests.get(places_url, timeout=15)
+            if places_resp.status_code == 200:
+                data = places_resp.json()
+                
+                if "features" in data and len(data["features"]) > 0:
+                    print(f"\nResults for {cat}:")
+                    for place in data["features"]:
+                        props = place["properties"]
+                        name = props.get("name", "Unnamed")
+                        addr = props.get("formatted", "No address")
+                        print(f"- {name} | {addr}")
+                        
+                        # Add to results
+                        all_results.append({
+                            "name": name,
+                            "address": addr,
+                            "lat": props.get("lat"),
+                            "lon": props.get("lon"),
+                            "category": cat,
+                            "categories": props.get("categories", [])
+                        })
+
+        if not all_results:
+            return [{"error": "No healthcare providers found nearby"}]
+
+        # Remove duplicates based on name and address
+        unique_results = []
+        seen = set()
+        for result in all_results:
+            key = (result["name"], result["address"])
+            if key not in seen:
+                seen.add(key)
+                unique_results.append(result)
+
+        return unique_results
+
+    except requests.exceptions.RequestException as e:
+        return [{"error": f"API request failed: {str(e)}"}]
+    except Exception as e:
+        return [{"error": f"Unexpected error: {str(e)}"}]
+
+
+# ----------------------------
+# Streamlit UI
+# ----------------------------
+st.set_page_config(page_title="Silent Friend", page_icon="🤖", layout="centered")
+
+st.title("🤖 Silent Friend – AI-Powered Emotional Support Chatbot")
+st.caption("Your private space to reflect silently. Responses only when you ask.")
+
+# Input options
+st.subheader("💬 Enter your thoughts")
+user_input = st.text_area("Type here:", "")
+
+if st.button("🎤 Speak instead"):
+    spoken_text = speech_to_text()
+    if spoken_text:
+        st.write("You said:", spoken_text)
+        user_input = spoken_text
+
+# Emotion detection
+if user_input:
+    emotion = detect_emotion(user_input)
+    st.success(f"Detected Emotion: **{emotion}**")
+
+    # Show motivational reply only if requested
+    if st.button("💡 Need Motivation?"):
+        reply = generate_motivational_reply(emotion)
+        st.info(reply)
+
+# Nearby Professionals Search
+st.subheader("🗺️ Find Nearby Mental Health Professionals")
+user_location = st.text_input("Enter your city or area:", "Rawalpindi")
+
+if st.button("Search Psychiatrists"):
+    results = find_nearby_psychiatrists(user_location)
+    if "error" in results[0]:
+        st.error(results[0]["error"])
+    else:
+        for idx, place in enumerate(results, start=1):
+            st.markdown(f"**{idx}. {place['name']}**")
+            st.write(f"📍 Latitude: {place['lat']}, Longitude: {place['lon']}")
+            try:
+                st.map([{"lat": float(place["lat"]), "lon": float(place["lon"])}])
+            except Exception:
+                pass
+
+# Show History
+st.subheader("📜 Recent Emotional Reflections (Private & Encrypted)")
+history = get_history()
+for e, t, ts in history:
+    st.write(f"[{ts}] {t} → **{e}**")
